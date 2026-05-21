@@ -1,0 +1,424 @@
+# ============================================================
+#  SECURITY PIPELINE — Flutter (Android · iOS · Desktop)
+#  Triggers: push a main/develop, cualquier Pull Request
+#  Herramientas:
+#    Gitleaks        → secretos y API keys en el código
+#    pubspec_analyzer→ inventario paquetes, versiones, CVEs via OSV + pub.dev
+#    dart pub audit  → dependencias vulnerables (pub.dev)
+#    OSV Scanner     → vulnerabilidades en pubspec.lock (Google OSV)
+#    Trivy           → CVEs en el filesystem del proyecto
+#    MobSF           → análisis estático del APK generado
+#    semgrep         → patrones inseguros en Dart
+#    custom checks   → HTTP cleartext, almacenamiento inseguro, TLS
+# ============================================================
+
+name: 🔐 Flutter Security Pipeline
+
+on:
+  push:
+    branches: [main, develop, "release/**"]
+  pull_request:
+    branches: [main, develop]
+
+permissions:
+  contents: read
+  security-events: write   # para subir resultados a GitHub Security tab
+  pull-requests: write     # para comentar hallazgos en el PR
+
+env:
+  FLUTTER_VERSION: "3.19.0"
+  REPORTS_DIR: security-reports
+  FAIL_ON_CRITICAL: "true"
+
+jobs:
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 1 · Secret Scanning
+  # ────────────────────────────────────────────────────────────
+  secret-scanning:
+    name: 🔑 Secret Scanning (Gitleaks)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # historial completo para detectar secretos en commits anteriores
+
+      - name: Run Gitleaks
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITLEAKS_LICENSE: ${{ secrets.GITLEAKS_LICENSE }}  # solo necesario para repos privados
+
+      - name: Upload Gitleaks report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: gitleaks-report
+          path: results.sarif
+          if-no-files-found: ignore
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 2 · Dependency Audit (pub.dev)
+  # ────────────────────────────────────────────────────────────
+  dependency-audit:
+    name: 📦 Dependency Audit (dart pub audit)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Run dart pub audit
+        run: |
+          mkdir -p ${{ env.REPORTS_DIR }}/pub-audit
+          dart pub audit --json > ${{ env.REPORTS_DIR }}/pub-audit/pub-audit.json 2>&1 || true
+          dart pub audit > ${{ env.REPORTS_DIR }}/pub-audit/pub-audit.txt 2>&1 || true
+          cat ${{ env.REPORTS_DIR }}/pub-audit/pub-audit.txt
+
+      - name: Check for critical vulnerabilities
+        run: |
+          python3 scripts/check_pub_audit.py \
+            --report ${{ env.REPORTS_DIR }}/pub-audit/pub-audit.json \
+            --fail-on-critical ${{ env.FAIL_ON_CRITICAL }}
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: pub-audit-report
+          path: ${{ env.REPORTS_DIR }}/pub-audit/
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 2b · Deep Package Scan — OSV + pub.dev API
+  #   Inventario completo de paquetes, versiones instaladas vs.
+  #   últimas disponibles, CVEs via Google OSV, deprecated,
+  #   informe HTML con guías de remediación Flutter-específicas
+  # ────────────────────────────────────────────────────────────
+  package-deep-scan:
+    name: 📦 Deep Package Scan (OSV + pub.dev)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Run OSV Scanner
+        uses: google/osv-scanner-action@v1
+        with:
+          scan-args: |-
+            --lockfile=pubspec.lock
+            --format=json
+            --output=${{ env.REPORTS_DIR }}/osv/osv-report.json
+        continue-on-error: true
+
+      - name: Run pubspec deep analyzer
+        run: |
+          mkdir -p ${{ env.REPORTS_DIR }}/packages
+          python3 scripts/pubspec_analyzer.py \
+            --pubspec-yaml pubspec.yaml \
+            --pubspec-lock pubspec.lock \
+            --output ${{ env.REPORTS_DIR }}/packages/packages-report.html \
+            --json-output ${{ env.REPORTS_DIR }}/packages/packages-report.json \
+            --app-name "${{ github.repository }}" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}" \
+            --max-packages 80 \
+            --fail-on-critical ${{ env.FAIL_ON_CRITICAL }}
+
+      - name: Upload package reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: package-security-report
+          path: |
+            ${{ env.REPORTS_DIR }}/packages/
+            ${{ env.REPORTS_DIR }}/osv/
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 3 · SAST — Semgrep (patrones Dart inseguros)
+  # ────────────────────────────────────────────────────────────
+  sast-semgrep:
+    name: 🔎 SAST — Semgrep (Dart)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Semgrep
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: >-
+            p/secrets
+            p/owasp-top-ten
+            r/dart.lang.security
+          generateSarif: "1"
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}  # opcional, para dashboard
+
+      - name: Run custom Dart security rules
+        run: |
+          mkdir -p ${{ env.REPORTS_DIR }}/semgrep
+          docker run --rm \
+            -v $(pwd):/src \
+            returntocorp/semgrep semgrep scan \
+              --config /src/config/semgrep-dart.yml \
+              --json \
+              --output /src/${{ env.REPORTS_DIR }}/semgrep/semgrep-dart.json \
+              /src/lib || true
+
+      - name: Upload SARIF to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+        continue-on-error: true
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: semgrep-report
+          path: ${{ env.REPORTS_DIR }}/semgrep/
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 4 · Custom Dart Security Checks
+  #   - HTTP cleartext (no HTTPS)
+  #   - Almacenamiento inseguro (SharedPreferences con datos sensibles)
+  #   - TLS/certificate pinning ausente
+  #   - Permisos excesivos en AndroidManifest / Info.plist
+  # ────────────────────────────────────────────────────────────
+  dart-security-checks:
+    name: 🎯 Dart Security Checks
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Run custom security checks
+        run: |
+          mkdir -p ${{ env.REPORTS_DIR }}/dart-checks
+          python3 scripts/dart_security_checks.py \
+            --source-dir lib \
+            --android-manifest android/app/src/main/AndroidManifest.xml \
+            --info-plist ios/Runner/Info.plist \
+            --output ${{ env.REPORTS_DIR }}/dart-checks/dart-checks-report.json \
+            --fail-on-critical ${{ env.FAIL_ON_CRITICAL }}
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: dart-checks-report
+          path: ${{ env.REPORTS_DIR }}/dart-checks/
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 5 · Build APK + MobSF Analysis
+  # ────────────────────────────────────────────────────────────
+  apk-security-analysis:
+    name: 🤖 APK Security (MobSF)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          channel: stable
+          cache: true
+
+      - name: Setup Java (para Android build)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Get dependencies
+        run: flutter pub get
+
+      - name: Build APK (debug — solo para análisis)
+        run: |
+          flutter build apk --debug \
+            --dart-define=API_URL=${{ secrets.API_URL || 'https://api.example.com' }}
+
+      - name: Start MobSF
+        run: |
+          docker pull opensecurity/mobile-security-framework-mobsf:latest
+          docker run -d \
+            --name mobsf \
+            -p 8000:8000 \
+            -e MOBSF_API_KEY=mobsf_test_key \
+            opensecurity/mobile-security-framework-mobsf:latest
+          # Esperar a que arranque
+          sleep 30
+          curl -f http://localhost:8000 || (docker logs mobsf && exit 1)
+
+      - name: Upload APK to MobSF
+        run: |
+          mkdir -p ${{ env.REPORTS_DIR }}/mobsf
+          # Subir APK
+          UPLOAD=$(curl -s -F "file=@build/app/outputs/flutter-apk/app-debug.apk" \
+            -H "Authorization: mobsf_test_key" \
+            http://localhost:8000/api/v1/upload)
+          echo "Upload response: $UPLOAD"
+          HASH=$(echo $UPLOAD | python3 -c "import sys,json; print(json.load(sys.stdin)['hash'])")
+          echo "APK hash: $HASH"
+          echo "APK_HASH=$HASH" >> $GITHUB_ENV
+
+          # Escanear
+          curl -s -X POST \
+            --url http://localhost:8000/api/v1/scan \
+            -H "Authorization: mobsf_test_key" \
+            -d "scan_type=apk&file_name=app-debug.apk&hash=$HASH" \
+            > ${{ env.REPORTS_DIR }}/mobsf/scan-result.json
+
+      - name: Get MobSF PDF report
+        run: |
+          curl -s -X POST \
+            --url http://localhost:8000/api/v1/download_pdf \
+            -H "Authorization: mobsf_test_key" \
+            -d "hash=${{ env.APK_HASH }}" \
+            --output ${{ env.REPORTS_DIR }}/mobsf/mobsf-report.pdf
+
+      - name: Check MobSF security score
+        run: |
+          python3 scripts/check_mobsf_score.py \
+            --report ${{ env.REPORTS_DIR }}/mobsf/scan-result.json \
+            --min-score 60 \
+            --fail-on-critical ${{ env.FAIL_ON_CRITICAL }}
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mobsf-report
+          path: ${{ env.REPORTS_DIR }}/mobsf/
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 6 · Trivy filesystem scan
+  # ────────────────────────────────────────────────────────────
+  trivy-scan:
+    name: 🐳 Trivy Filesystem Scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Run Trivy
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: sarif
+          output: trivy-results.sarif
+          severity: CRITICAL,HIGH
+          exit-code: "0"
+
+      - name: Run Trivy (JSON para reporte)
+        uses: aquasecurity/trivy-action@master
+        with:
+          scan-type: fs
+          scan-ref: .
+          format: json
+          output: trivy-results.json
+          severity: CRITICAL,HIGH
+
+      - name: Upload SARIF to GitHub Security
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: trivy-results.sarif
+        continue-on-error: true
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-report
+          path: trivy-results.json
+
+  # ────────────────────────────────────────────────────────────
+  # JOB 7 · Consolidated Report + PR Comment
+  # ────────────────────────────────────────────────────────────
+  consolidated-report:
+    name: 📊 Consolidated Report
+    runs-on: ubuntu-latest
+    needs:
+      - secret-scanning
+      - dependency-audit
+      - package-deep-scan
+      - sast-semgrep
+      - dart-security-checks
+      - apk-security-analysis
+      - trivy-scan
+    if: always()
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download all reports
+        uses: actions/download-artifact@v4
+        with:
+          path: ${{ env.REPORTS_DIR }}
+
+      - name: Generate consolidated HTML report
+        run: |
+          python3 scripts/consolidate_flutter_reports.py \
+            --reports-dir ${{ env.REPORTS_DIR }} \
+            --output ${{ env.REPORTS_DIR }}/security-summary.html \
+            --app-name "${{ github.repository }}" \
+            --commit "${{ github.sha }}" \
+            --branch "${{ github.ref_name }}"
+
+      - name: Comment on PR
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const fs = require('fs');
+            let summary = '';
+            try {
+              const raw = fs.readFileSync('${{ env.REPORTS_DIR }}/pr-summary.md', 'utf8');
+              summary = raw;
+            } catch(e) {
+              summary = '⚠️ No se pudo generar el resumen automático.';
+            }
+            github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: summary
+            });
+
+      - name: Upload consolidated report
+        uses: actions/upload-artifact@v4
+        with:
+          name: 🔐-security-summary
+          path: ${{ env.REPORTS_DIR }}/security-summary.html
+
+      - name: Fail if critical findings
+        run: |
+          python3 scripts/check_overall_status.py \
+            --reports-dir ${{ env.REPORTS_DIR }} \
+            --fail-on-critical ${{ env.FAIL_ON_CRITICAL }}

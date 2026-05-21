@@ -1,0 +1,108 @@
+# ============================================================
+#  semgrep-dart.yml — Reglas de seguridad personalizadas para Dart/Flutter
+#  Coloca este archivo en config/ en la raíz del proyecto
+# ============================================================
+
+rules:
+
+  # ── TLS / Certificate pinning ────────────────────────────
+  - id: dart-tls-bad-certificate-callback
+    pattern: |
+      HttpClient().badCertificateCallback = ($CERT, $HOST, $PORT) => true;
+    message: "Verificación TLS desactivada — acepta cualquier certificado incluyendo inválidos"
+    severity: ERROR
+    languages: [generic]
+    metadata:
+      cwe: "CWE-295"
+      owasp: "M3: Insecure Communication"
+      fix: "Implementa certificate pinning. Nunca retornes true en badCertificateCallback."
+
+  - id: dart-http-no-https
+    pattern: Uri.parse("http://$URL")
+    message: "URL HTTP sin cifrar — usa HTTPS"
+    severity: WARNING
+    languages: [generic]
+    metadata:
+      cwe: "CWE-319"
+
+  # ── Almacenamiento inseguro ───────────────────────────────
+  - id: dart-shared-prefs-sensitive
+    patterns:
+      - pattern: $PREFS.setString($KEY, $VALUE)
+      - metavariable-regex:
+          metavariable: $KEY
+          regex: '(?i)(password|passwd|secret|token|api_key|auth|credential)'
+    message: "Dato sensible guardado en SharedPreferences (sin cifrar). Usa flutter_secure_storage."
+    severity: ERROR
+    languages: [generic]
+    metadata:
+      cwe: "CWE-312"
+      fix: "Reemplaza SharedPreferences con flutter_secure_storage para datos sensibles."
+
+  # ── Secretos hardcodeados ─────────────────────────────────
+  - id: dart-hardcoded-api-key
+    patterns:
+      - pattern: |
+          const $VAR = "$SECRET";
+      - metavariable-regex:
+          metavariable: $VAR
+          regex: '(?i)(api_key|apiKey|secret|token|password|private_key)'
+      - metavariable-regex:
+          metavariable: $SECRET
+          regex: '[A-Za-z0-9+/=_\-]{16,}'
+    message: "Posible secreto hardcodeado como constante Dart"
+    severity: ERROR
+    languages: [generic]
+    metadata:
+      cwe: "CWE-798"
+      fix: "Usa flutter_dotenv o --dart-define para inyectar secretos en tiempo de build."
+
+  # ── Logging de datos sensibles ────────────────────────────
+  - id: dart-debug-print-sensitive
+    patterns:
+      - pattern: debugPrint($MSG)
+      - metavariable-regex:
+          metavariable: $MSG
+          regex: '(?i)(password|token|secret|key|credential|auth)'
+    message: "Posible log de dato sensible con debugPrint"
+    severity: WARNING
+    languages: [generic]
+    metadata:
+      cwe: "CWE-532"
+
+  - id: dart-print-sensitive
+    patterns:
+      - pattern: print($MSG)
+      - metavariable-regex:
+          metavariable: $MSG
+          regex: '(?i)(password|token|secret|key|credential)'
+    message: "Posible log de dato sensible con print()"
+    severity: WARNING
+    languages: [generic]
+
+  # ── Ejecución de procesos ─────────────────────────────────
+  - id: dart-process-run-injection
+    pattern: Process.run($CMD, [..., $INPUT, ...])
+    message: "Posible inyección de comandos — valida y sanitiza $INPUT antes de Process.run"
+    severity: ERROR
+    languages: [generic]
+    metadata:
+      cwe: "CWE-78"
+
+  # ── Criptografía débil ────────────────────────────────────
+  - id: dart-weak-random
+    pattern: Random().nextInt($N)
+    message: "Random() no es criptográficamente seguro — usa Random.secure() para tokens/keys"
+    severity: WARNING
+    languages: [generic]
+    metadata:
+      cwe: "CWE-338"
+      fix: "Usa Random.secure() para generación de valores criptográficos."
+
+  - id: dart-md5-usage
+    pattern: md5.convert($DATA)
+    message: "MD5 es inseguro para hashing criptográfico — usa SHA-256 o superior"
+    severity: WARNING
+    languages: [generic]
+    metadata:
+      cwe: "CWE-327"
